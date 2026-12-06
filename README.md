@@ -29,6 +29,11 @@
 GTR models deliver strong dense predictions across segmentation, pose, depth, and detection, while scaling efficiently to high-resolution inputs.
 </div>
 
+In pursuit of efficient dense prediction, GTR yields three key insights:
+- 🙈 Long-range dependency modeling and local spatial modeling should be **decoupled**.
+- 🙉 Knowledge transfers across computational paradigms with **a single L2 loss**.
+- 🙊 **Pure linear attention** is sufficient for modern real-time detection.
+
 <div align="center">
 <img src="assets/demo_multitask.gif" width="100%" />
 
