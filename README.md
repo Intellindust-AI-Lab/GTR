@@ -44,6 +44,7 @@ an indoor scene (right).
 </div>
 
 ## 🔥 Changelog
+- **[2026-12-06]** 😘 Thanks to [@mc373906408](https://github.com/mc373906408) for reporting wrong FP32 outputs around `GridSample` with TensorRT 10.16.1.11 on an RTX 5070 Ti and sharing a reproduction in [#4](https://github.com/Intellindust-AI-Lab/GTR/issues/4)! This looks like a TensorRT bug: changing only the ONNX graph outputs restores correct results. We’ve listed it under [Known issues](#known-issues).
 - **[2026-11-12]** 🙏 Thanks to [@jsshin-hamsterlab](https://github.com/jsshin-hamsterlab) for reporting NaN outputs during FP16 inference with the released checkpoints and sharing a minimal reproduction in [#3](https://github.com/Intellindust-AI-Lab/GTR/issues/3)! We’ve fixed the underlying numerical overflow in the fused CUDA GLA kernel.
 - **[2026-10-15]** 🚀 Optimized training infrastructure with batched matching-index transfers and caching, reducing CPU–GPU synchronization.
 - **[2026-09-27]** 🥳 Thanks to [Xuban Ceccon (@EHxuban11)](https://github.com/EHxuban11) for integrating GTR into [LibreYOLO](https://www.libreyolo.com/docs/models/gtr)!
@@ -61,6 +62,7 @@ an indoor scene (right).
 - [Training](#training)
 - [Inference and Benchmarks](#inference-and-benchmarks)
 - [TensorRT Deployment](#tensorrt-deployment)
+  - [Known Issues](#known-issues)
 - [Acknowledgements](#acknowledgements)
 - [Citation](#citation)
 
@@ -314,6 +316,14 @@ python tools/benchmark/torch_speed.py --configs configs/det/coco_finetune/gtr_s.
 TensorRT support lives in [`tensorrt_plugin/`](tensorrt_plugin). It includes ONNX export, fp32/fp16 engine builds with `trtexec`, and PyTorch-vs-TensorRT checks. GLA is handled by a TensorRT plugin backed by the CUDA kernels in `engine/gtr/backbone/csrc`.
 
 More details are in [`tensorrt_plugin/README.md`](tensorrt_plugin/README.md).
+
+### Known issues
+
+TensorRT can build an engine that runs without errors and still returns wrong outputs. Reported so far:
+
+- **TensorRT 10.16.1.11 on RTX 5070 Ti (sm_120)**, FP32 export without the GLA plugin: the decoder's `GridSample` returns wrong values ([#4](https://github.com/Intellindust-AI-Lab/GTR/issues/4)).
+
+Export and verify with the checkpoint you deploy (`--resume` for both `export_onnx.py` and `verify_trt.py`), on the target GPU: a cosine below 0.99 (`sorted_cos` for query heads), or NaN, means a broken engine.
 
 
 ## Acknowledgements💗
