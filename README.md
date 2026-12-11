@@ -70,6 +70,7 @@ an indoor scene (right).
 - [Inference and Benchmarks](#inference-and-benchmarks)
 - [TensorRT Deployment](#tensorrt-deployment)
   - [Known Issues](#known-issues)
+- [Our Mission](#our-mission)
 - [Acknowledgements](#acknowledgements)
 - [Citation](#citation)
 
@@ -331,6 +332,20 @@ TensorRT can build an engine that runs without errors and still returns wrong ou
 - **TensorRT 10.16.1.11 on RTX 5070 Ti (sm_120)**, FP32 export without the GLA plugin: the decoder's `GridSample` returns wrong values ([#4](https://github.com/Intellindust-AI-Lab/GTR/issues/4)).
 
 Export and verify with the checkpoint you deploy (`--resume` for both `export_onnx.py` and `verify_trt.py`), on the target GPU: a cosine below 0.99 (`sorted_cos` for query heads), or NaN, means a broken engine.
+
+
+## Our Mission
+
+**Our mission is to build powerful, efficient AI models and make them effortless to deploy. 🚀**
+
+<div align="center">
+
+<img src="assets/research_to_product.png" width="80%" />
+
+<sub>From Andrew Davison.</sub>
+
+</div>
+
 
 
 ## Acknowledgements💗
