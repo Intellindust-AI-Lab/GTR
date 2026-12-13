@@ -3,10 +3,12 @@
 The hand-written chunk-GLA kernel becomes one custom node per ViT block
 (`GatedLinearAttention`, served by trt_plugin/libgla_plugin.so in TensorRT);
 everything else is standard ONNX (opset 17: LayerNormalization, GridSample, TopK ...).
+`--gla` replaces that custom node with standard operators for runtimes without the plugin.
 
 Examples:
     python export_onnx.py -c ../configs/det/coco_finetune/gtr_s.yml -o out/gtr_s_fp32.onnx
     python export_onnx.py -c ../configs/det/coco_finetune/gtr_s.yml -o out/gtr_s_fp16.onnx --dtype fp16
+    python export_onnx.py -c ../configs/det/coco_finetune/gtr_s.yml -o out/gtr_s_ort.onnx --gla primitive
     python export_onnx.py -c ../configs/depth/pretrain/gtrdepth_l.yml --resume ../weights/depth/gtrdepth_l.pth ...
 """
 
@@ -25,7 +27,7 @@ import torch
 import torch.nn as nn
 
 from engine.core import YAMLConfig
-from gtr_onnx_patches import CUSTOM_DOMAIN, GLA_OP, TASK_OUTPUTS, prepare_for_export
+from gtr_onnx_patches import CUSTOM_DOMAIN, GLA_OP, LA_OP, LA_OPSET, TASK_OUTPUTS, prepare_for_export
 
 BACKBONES = ('ViTAdapter', 'ViTAdapterSpatialSwiGLU')
 _IMAGENET_MEAN = (0.485, 0.456, 0.406)
@@ -170,6 +172,35 @@ def _drop_noop_casts(m):
     return removed
 
 
+def _require_linear_attention():
+    import onnx
+    if onnx.defs.onnx_opset_version() < LA_OPSET:
+        raise SystemExit(f'--gla linear_attention needs the ONNX {LA_OP} operator (opset {LA_OPSET}, onnx >= 1.22); '
+                         f'onnx {onnx.__version__} stops at opset {onnx.defs.onnx_opset_version()}')
+
+
+def _to_linear_attention(m):
+    """Turn the traced placeholders into the standard LinearAttention operator: bring the
+    graph from the export opset to opset 27, then move the nodes to the default domain.
+    Returns (model, number of nodes)."""
+    import onnx
+    if not any(node.op_type == LA_OP and node.domain == CUSTOM_DOMAIN for node in m.graph.node):
+        return m, 0
+    m = onnx.version_converter.convert_version(m, LA_OPSET)
+    # The converter keeps the exporter's IR version, which predates opset 27.
+    m.ir_version = max(m.ir_version, onnx.helper.find_min_ir_version_for(m.opset_import, ignore_unknown=True))
+    n = 0
+    for node in m.graph.node:
+        if node.op_type == LA_OP and node.domain == CUSTOM_DOMAIN:
+            q, k, v, gk = node.input
+            node.domain = ''
+            del node.input[:]
+            node.input.extend([q, k, v, '', gk])             # '' = no past_state: start from zeros
+            node.output.append(node.output[0] + '_state')    # present_state is a required output
+            n += 1
+    return m, n
+
+
 def finalize_onnx(path, simplify=True, check=True):
     import onnx
     m = onnx.load(path)
@@ -192,6 +223,7 @@ def finalize_onnx(path, simplify=True, check=True):
             if ok:
                 m = m2
             print(f'[ok] dropped {removed} no-op Cast nodes: {len(m.graph.node)} nodes')
+    m, n_la = _to_linear_attention(m)
     # TensorRT resolves plugins from the default ("") domain: rename the custom nodes and
     # drop the custom opset import.
     n = 0
@@ -204,7 +236,7 @@ def finalize_onnx(path, simplify=True, check=True):
     m.opset_import.extend(kept)
     onnx.save(m, path)
     hist = Counter(node.op_type for node in m.graph.node)
-    print(f'[info] {GLA_OP} nodes: {n}; final graph {len(m.graph.node)} nodes')
+    print(f'[info] {GLA_OP} nodes: {n}; {LA_OP} nodes: {n_la}; final graph {len(m.graph.node)} nodes')
     print('[info] op histogram:', ', '.join(f'{k}:{v}' for k, v in hist.most_common(25)))
     if check:
         # The custom op lives in the default domain now, so the checker cannot validate the
@@ -216,7 +248,8 @@ def finalize_onnx(path, simplify=True, check=True):
         tmp.opset_import.append(onnx.helper.make_opsetid(CUSTOM_DOMAIN, 1))
         onnx.checker.check_model(tmp)
         print('[ok] onnx.checker passed')
-    return dict(nodes=len(m.graph.node), gla_nodes=n, ops=dict(hist))
+    return dict(nodes=len(m.graph.node), gla_nodes=n, linear_attention_nodes=n_la,
+                opset=next(o.version for o in m.opset_import if o.domain in ('', 'ai.onnx')), ops=dict(hist))
 
 
 def main():
@@ -229,6 +262,12 @@ def main():
     p.add_argument('--dtype', default='fp32', choices=['fp32', 'fp16'],
                    help='export the model in this dtype (fp16 = weights + activations fp16)')
     p.add_argument('--opset', type=int, default=17)
+    p.add_argument('--gla', default='plugin', choices=['plugin', 'linear_attention', 'primitive'],
+                   help="what the GLA recurrence becomes: 'plugin' (default; custom node for trt_plugin/), "
+                        "'linear_attention' (standard ONNX LinearAttention; the graph is raised to opset 27: "
+                        "needs onnx>=1.22, runs in onnxruntime>=1.32) or 'primitive' (CumSum/Exp/MatMul at "
+                        "--opset, for runtimes without LinearAttention). The last two are fp32 only; "
+                        "--no-fuse-gate and --gk-in-plugin only concern 'plugin'")
     p.add_argument('--batch', type=int, default=1)
     p.add_argument('--no-fuse-gate', action='store_true',
                    help='keep RMSNorm+swish gate as ONNX ops instead of fusing into the plugin')
@@ -258,6 +297,13 @@ def main():
     args = p.parse_args()
 
     backbone = None if args.backbone == 'config' else args.backbone
+    if args.gla != 'plugin' and args.dtype != 'fp32':
+        p.error(f'--gla {args.gla} exports fp32 only: the GLA output squared overflows fp16 in the '
+                'RMSNorm that follows (the plugin fuses that norm; use --gla plugin for fp16)')
+    if args.gla == 'linear_attention':
+        _require_linear_attention()
+    fuse_gate = args.gla == 'plugin' and not args.no_fuse_gate
+    gk_in_plugin = args.gla == 'plugin' and args.gk_in_plugin
     torch.manual_seed(args.seed)
     model, post, task, (H, W) = build_model(args.config, backbone, args.resume, args.postproc)
     dtype = torch.float16 if args.dtype == 'fp16' else torch.float32
@@ -265,12 +311,12 @@ def main():
     model = model.to(device=device, dtype=dtype).eval()
     if post is not None:
         post = post.to(device).eval()
-    n_gla = prepare_for_export(model, (H, W), fuse_gate=not args.no_fuse_gate,
-                               gk_in_plugin=args.gk_in_plugin, static_perm=not args.no_static_perm,
+    n_gla = prepare_for_export(model, (H, W), fuse_gate=fuse_gate,
+                               gk_in_plugin=gk_in_plugin, static_perm=not args.no_static_perm,
                                split_qkv=args.split_qkv, fold_gk=not args.no_fold_gk,
-                               ln2d_reduce=args.ln2d_reduce, atlas=args.atlas)
+                               ln2d_reduce=args.ln2d_reduce, atlas=args.atlas, gla=args.gla)
     print(f'[info] task={task} eval={H}x{W} dtype={args.dtype} patched {n_gla} GLA modules '
-          f'(fuse_gate={not args.no_fuse_gate}, gk_in_plugin={args.gk_in_plugin}, '
+          f'(gla={args.gla}, fuse_gate={fuse_gate}, gk_in_plugin={gk_in_plugin}, '
           f'static_perm={not args.no_static_perm}, split_qkv={args.split_qkv}, fold_gk={not args.no_fold_gk}, '
           f'ln2d_reduce={args.ln2d_reduce}, atlas={args.atlas}, part={args.part})')
 
@@ -316,7 +362,7 @@ def main():
     print(f'[ok] exported {args.output}')
     stats = finalize_onnx(args.output, simplify=not args.no_simplify, check=not args.no_check)
     meta = dict(config=args.config, task=task, eval_size=[H, W], dtype=args.dtype, batch=args.batch, seed=args.seed,
-                backbone=backbone or 'config', fuse_gate=not args.no_fuse_gate, gk_in_plugin=args.gk_in_plugin,
+                backbone=backbone or 'config', gla=args.gla, fuse_gate=fuse_gate, gk_in_plugin=gk_in_plugin,
                 static_perm=not args.no_static_perm, split_qkv=args.split_qkv, fold_gk=not args.no_fold_gk,
                 ln2d_reduce=args.ln2d_reduce, atlas=args.atlas, part=args.part,
                 postproc=args.postproc, uint8_input=args.uint8_input,

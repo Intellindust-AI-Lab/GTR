@@ -4,6 +4,8 @@
    ``custom::GatedLinearAttention`` (the TensorRT plugin in ``trt_plugin/``) instead of the
    Triton / CUDA-extension call. Everything around it (fused qkv GEMM, gk projection,
    logsigmoid gate, RMSNorm-gate, o_proj) stays standard ONNX.
+   Two plugin-free alternatives (``gla=``) keep the whole graph standard: the ONNX
+   ``LinearAttention`` operator (opset 27) or a CumSum/Exp/MatMul closed form (opset 17).
 2. ``GTRTransformer._build_value_atlas`` (det/seg MSDA fast path) is rebuilt without in-place
    slice assignment (which the tracer would turn into ScatterND): Concat with zero blocks by
    default, Pad+Add optionally (hits a TensorRT 11.2 fusion bug in some builds), or no atlas.
@@ -26,6 +28,9 @@ from engine.gtr.det.segmentation_head import SegmentationHead
 
 CUSTOM_DOMAIN = 'custom'
 GLA_OP = 'GatedLinearAttention'
+LA_OP = 'LinearAttention'      # standard ONNX operator
+LA_OPSET = 27                  # the opset that introduced it (onnx 1.22)
+GLA_CHUNK = 64                 # chunk length of the closed form (fla's chunk size)
 
 # Raw model outputs per task (order = ONNX output order).
 TASK_OUTPUTS = {
@@ -91,6 +96,66 @@ class _GLAOp6(torch.autograd.Function):
         return out
 
 
+def _gla_closed_form(q, k, v, g, scale):
+    """Chunk-parallel closed form of the GLA recurrence in plain tensor ops:
+
+        S_t = diag(exp(g_t)) S_{t-1} + k_t v_t^T,    o_t = scale * q_t^T S_t
+
+    q, k, g [B,T,H,K]; v [B,T,H,V] -> o [B,T,H,V]. Every exponent is a sum or a difference
+    of log-gates taken before exp(), so it is <= 0 for all causal pairs: nothing overflows
+    however strong the gates are (the failure mode of #3)."""
+    B, T, H, _ = q.shape
+    V = v.shape[-1]
+    C = min(GLA_CHUNK, T)
+    N = -(-T // C)
+    pad = N * C - T
+    if pad:
+        # Zero tokens appended after the sequence cannot influence earlier outputs.
+        q, k, v, g = (F.pad(x, (0, 0, 0, 0, 0, pad)) for x in (q, k, v, g))
+    q, k, v, g = (x.transpose(1, 2).reshape(B, H, N, C, x.shape[-1]) for x in (q, k, v, g))
+
+    G = g.cumsum(3)                                                # inclusive, per chunk
+    # Inside a chunk: A[i,j] = sum_d q_i[d] k_j[d] exp(G_i[d] - G_j[d]) for j <= i.
+    decay = (G.unsqueeze(4) - G.unsqueeze(3)).clamp(max=0).exp()   # [B,H,N,C,C,K]
+    A = (q.unsqueeze(4) * k.unsqueeze(3) * decay).sum(-1) * q.new_ones(C, C).tril()
+    o = A @ v                                                      # [B,H,N,C,V]
+    if N > 1:
+        G_last = G[:, :, :, -1]                                    # log decay of a whole chunk
+        # What chunk n leaves in the state: P_n = sum_j diag(exp(G_last - G_j)) k_j v_j^T.
+        P = (k * (G_last.unsqueeze(3) - G).exp()).transpose(3, 4) @ v              # [B,H,N,K,V]
+        # State entering chunk n: S_n = sum_{m<n} diag(exp(sum_{m<c<n} G_last[c])) P_m. For each m
+        # the inner sum is a running sum that starts at chunk m+1: subtracting two cumulative
+        # sums over the whole sequence instead would cancel in fp32.
+        before = q.new_ones(N, N).tril(-1).unsqueeze(-1)                           # [n,m,1]: m < n
+        between = F.pad((G_last.unsqueeze(3) * before).cumsum(2)[:, :, :-1], (0, 0, 0, 0, 1, 0))
+        D = between.exp() * before                                                 # [B,H,N,N,K]
+        S = (D.permute(0, 1, 4, 2, 3) @ P.transpose(2, 3)).transpose(2, 3)         # [B,H,N,K,V]
+        o = o + (q * G.exp()) @ S
+    o = (o * scale).reshape(B, H, N * C, V)
+    if pad:
+        o = o[:, :, :T]
+    return o.transpose(1, 2)
+
+
+class _LinearAttentionOp(torch.autograd.Function):
+    """Packed q,k,gk [B,T,H*K]; v [B,T,H*V] -> o [B,T,H*V]: the ONNX LinearAttention operator
+    with update_rule='gated', whose recurrence and 1/sqrt(K) scale are exactly GLA's. It is
+    traced into the custom domain because the TorchScript exporter cannot reach opset 27;
+    export_onnx.finalize_onnx moves it to the default domain once the graph is at opset 27."""
+
+    @staticmethod
+    def forward(ctx, q, k, v, gk, num_heads):
+        q, k, v, gk = (t.unflatten(-1, (num_heads, -1)) for t in (q, k, v, gk))
+        return _gla_closed_form(q, k, v, gk, q.shape[-1] ** -0.5).flatten(-2)
+
+    @staticmethod
+    def symbolic(g, q, k, v, gk, num_heads):
+        out = g.op(f'{CUSTOM_DOMAIN}::{LA_OP}', q, k, v, gk, update_rule_s='gated',
+                   q_num_heads_i=int(num_heads), kv_num_heads_i=int(num_heads))
+        out.setType(v.type())
+        return out
+
+
 def _manual_rms_norm(x, weight, eps):
     out = x * torch.rsqrt(x.pow(2).mean(dim=-1, keepdim=True) + eps)
     return out * weight if weight is not None else out
@@ -101,6 +166,11 @@ def _gla_forward_onnx(self, hidden_states, attention_mask=None, past_key_values=
     assert attention_mask is None and not self.use_short_conv and not self.qk_norm
     assert self.feature_map_fn is None and self.num_kv_groups == 1
     opts = self._onnx_gla_opts
+    # With the released checkpoints the GLA output reaches |o| ~ 300 (GTR-S) to 1100 (GTR-X)
+    # on a COCO image, so o^2 in the RMSNorm that follows overflows fp16. The plugin fuses
+    # that norm into its kernel; the standard-operator graphs are fp32 only.
+    assert opts['gla'] == 'plugin' or hidden_states.dtype == torch.float32, \
+        f"gla='{opts['gla']}' supports fp32 only"
 
     if getattr(self, 'fused_qkv_g_gk_low', False):
         if opts.get('fold_gk', True):
@@ -126,10 +196,11 @@ def _gla_forward_onnx(self, hidden_states, attention_mask=None, past_key_values=
         gk = self.gk_proj(hidden_states)
         g_pre = self.g_proj(hidden_states) if self.use_output_gate else None
 
-    q = rearrange(q, '... (h d) -> ... h d', d=self.head_k_dim)
-    k = rearrange(k, '... (h d) -> ... h d', d=self.head_k_dim)
-    gk = rearrange(gk, '... (h d) -> ... h d', d=self.head_k_dim)
-    v = rearrange(v, '... (h d) -> ... h d', d=self.head_v_dim)
+    if opts['gla'] != 'linear_attention':     # LinearAttention takes the heads packed
+        q = rearrange(q, '... (h d) -> ... h d', d=self.head_k_dim)
+        k = rearrange(k, '... (h d) -> ... h d', d=self.head_k_dim)
+        gk = rearrange(gk, '... (h d) -> ... h d', d=self.head_k_dim)
+        v = rearrange(v, '... (h d) -> ... h d', d=self.head_v_dim)
 
     if opts['gk_in_plugin']:
         assert self.clamp_min is None, 'gk_in_plugin requires clamp_min=None'
@@ -154,7 +225,13 @@ def _gla_forward_onnx(self, hidden_states, attention_mask=None, past_key_values=
                           scale, gk_norm_attr, float(norm.eps))
         o = rearrange(y.to(dt), '... h d -> ... (h d)')
     else:
-        o = _GLAOp4.apply(h16(q), h16(k), h16(v), h16(gk), scale, gk_norm_attr).to(dt)
+        if opts['gla'] == 'linear_attention':
+            o = _LinearAttentionOp.apply(q, k, v, gk, self.num_heads)
+            o = rearrange(o, '... (h d) -> ... h d', d=self.head_v_dim)
+        elif opts['gla'] == 'primitive':
+            o = _gla_closed_form(q, k, v, gk, scale)
+        else:
+            o = _GLAOp4.apply(h16(q), h16(k), h16(v), h16(gk), scale, gk_norm_attr).to(dt)
         if self.use_output_gate:
             g_ = rearrange(g_pre, '... (h d) -> ... h d', d=self.head_v_dim)
             if self.fuse_norm_and_gate:
@@ -302,17 +379,23 @@ def _install_static_perm(vit: VisionTransformerSpatialSwiGLU, grid):
 
 # --------------------------------------------------------------------------- entry point
 def prepare_for_export(model: nn.Module, eval_size, fuse_gate=True, gk_in_plugin=False, static_perm=True,
-                       split_qkv=False, fold_gk=True, ln2d_reduce=False, atlas='none'):
+                       split_qkv=False, fold_gk=True, ln2d_reduce=False, atlas='none', gla='plugin'):
     """Apply all patches in place. ``model`` must already be ``.deploy()``-ed.
     ``atlas``: how det/seg build the MSDA value atlas: 'pad' (Pad+Add), 'concat' (Concat with
-    zero blocks) or 'none' (no atlas: one GridSample per level, as obb/pose do)."""
+    zero blocks) or 'none' (no atlas: one GridSample per level, as obb/pose do).
+    ``gla``: what the GLA recurrence becomes: 'plugin' (custom node for trt_plugin/),
+    'linear_attention' (the ONNX operator, opset 27) or 'primitive' (CumSum/Exp/MatMul);
+    the last two are fp32 only. ``fuse_gate`` and ``gk_in_plugin`` are features of the
+    plugin kernel only."""
     from engine.gtr.hybrid_encoder import _LayerNorm2d
+    assert gla in ('plugin', 'linear_attention', 'primitive'), gla
     n_gla = 0
     for m in model.modules():
         if ln2d_reduce and isinstance(m, _LayerNorm2d):
             m.forward = types.MethodType(_ln2d_forward_reduce, m)
         if isinstance(m, GatedLinearAttention):
-            m._onnx_gla_opts = dict(fuse_gate=fuse_gate, gk_in_plugin=gk_in_plugin, split_qkv=split_qkv,
+            m._onnx_gla_opts = dict(gla=gla, fuse_gate=fuse_gate and gla == 'plugin',
+                                    gk_in_plugin=gk_in_plugin and gla == 'plugin', split_qkv=split_qkv,
                                     fold_gk=fold_gk)
             if fold_gk and getattr(m, 'fused_qkv_g_gk_low', False):
                 _fold_gk_projection(m)

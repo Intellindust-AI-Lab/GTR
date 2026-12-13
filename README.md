@@ -51,6 +51,9 @@ an indoor scene (right).
 </div>
 
 ## 🔥 Changelog
+- **[2026-12-12]** 🚀 We are excited to see that ONNX now includes a native ```LinearAttention``` operator! GTR now supports FP32 ONNX inference. 
+
+> 🤔 From my perspective, the evolution from RNNs to attention and then to linear attention is a compelling illustration of the negation of the negation in dialectical materialism. Attention negated recurrence: it gave up the recurrent state and let every token attend directly to the whole history. Linear attention negates attention in turn, and recurrence comes back at a higher level. Its state is a fixed-size key-value memory that queries read from, so it keeps attention's associative lookup without having to store the entire history and scan it at every step. Recurrence from the RNN and retrieval from attention both survive in it, each in a changed form, which is what dialectics means by sublation.
 - **[2026-12-06]** 😘 Thanks to [@mc373906408](https://github.com/mc373906408) for reporting wrong FP32 outputs around `GridSample` with TensorRT 10.16.1.11 on an RTX 5070 Ti and sharing a reproduction in [#4](https://github.com/Intellindust-AI-Lab/GTR/issues/4)! This looks like a TensorRT bug: changing only the ONNX graph outputs restores correct results. We’ve listed it under [Known issues](#known-issues).
 - **[2026-11-12]** 🙏 Thanks to [@jsshin-hamsterlab](https://github.com/jsshin-hamsterlab) for reporting NaN outputs during FP16 inference with the released checkpoints and sharing a minimal reproduction in [#3](https://github.com/Intellindust-AI-Lab/GTR/issues/3)! We’ve fixed the underlying numerical overflow in the fused CUDA GLA kernel.
 - **[2026-10-15]** 🚀 Optimized training infrastructure with batched matching-index transfers and caching, reducing CPU–GPU synchronization.
@@ -68,6 +71,7 @@ an indoor scene (right).
 - [Evaluation](#evaluation)
 - [Training](#training)
 - [Inference and Benchmarks](#inference-and-benchmarks)
+- [ONNX Inference](#onnx-inference)
 - [TensorRT Deployment](#tensorrt-deployment)
   - [Known Issues](#known-issues)
 - [Our Mission](#our-mission)
@@ -318,6 +322,39 @@ python tools/benchmark/torch_speed.py --configs configs/det/coco_finetune/gtr_s.
 ```
 
 </details>
+
+## ONNX inference
+
+`tensorrt_plugin/export_onnx.py --gla` exports GTR in FP32 without the TensorRT plugin, using standard ONNX operators only:
+
+| `--gla` | GLA in the graph | Opset | Runs in |
+|---|---|---:|---|
+| `plugin` (default) | one custom node per block | 17 | TensorRT with the GLA plugin |
+| `linear_attention` | ONNX [`LinearAttention`](https://onnx.ai/onnx/operators/onnx__LinearAttention.html) with `update_rule="gated"` | 27 | ONNX Runtime ≥ 1.32 |
+| `primitive` | `CumSum`, `Exp` and `MatMul` | 17 | runtimes without `LinearAttention` |
+
+TensorRT 11.5's ONNX parser supports opsets up to 25, so it cannot import `LinearAttention` (opset 27). TensorRT deployment uses the default `plugin` export.
+
+On the CPU execution provider, ONNX Runtime 1.32 expands each `LinearAttention` node into a `Scan` over the tokens. Its speed relative to `primitive` depends on the CPU and the thread count. The `onnxruntime-gpu` wheels on PyPI are built for CUDA 13 from 1.27 on, so a CUDA 12 machine runs `linear_attention` with the CPU package.
+
+```bash
+pip install onnx onnxsim onnxruntime-gpu   # linear_attention: onnx>=1.22 to export, onnxruntime>=1.32 to run
+# CPU package instead of the GPU one:
+# pip install onnx onnxsim "onnxruntime>=1.32"
+
+# LinearAttention with the postprocessor: export, then run an image
+# (leave --opset alone: the script raises the graph to opset 27 itself)
+python tensorrt_plugin/export_onnx.py -c configs/det/coco_finetune/gtr_s.yml --resume weights/det/gtr_s_coco.pth \
+    -o gtr_s.onnx --gla linear_attention --postproc
+python tools/inference/onnx_inf.py -c configs/det/coco_finetune/gtr_s.yml --onnx gtr_s.onnx -i image.jpg
+
+# basic operators, raw outputs: export, then compare with PyTorch FP32 on the same input
+python tensorrt_plugin/export_onnx.py -c configs/det/coco_finetune/gtr_s.yml --resume weights/det/gtr_s_coco.pth \
+    -o gtr_s_raw.onnx --gla primitive
+python tensorrt_plugin/verify_onnx.py -c configs/det/coco_finetune/gtr_s.yml --resume weights/det/gtr_s_coco.pth \
+    --onnx gtr_s_raw.onnx
+```
+
 
 ## TensorRT deployment🚀
 

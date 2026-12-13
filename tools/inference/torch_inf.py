@@ -113,6 +113,8 @@ def draw_pose(im, labels, keypoints, scores, names, radius=3):
 
 def overlay_masks(im, masks, labels, alpha=0.5):
     """Per-query mask logits at head resolution -> binary overlay at image resolution."""
+    if len(masks) == 0:     # nothing above the threshold: F.interpolate rejects an empty batch
+        return
     m = torch.as_tensor(masks)[None].float()
     m = F.interpolate(m, size=(im.size[1], im.size[0]), mode='bilinear', align_corners=False)
     m = (m.sigmoid()[0] > 0.5).numpy()

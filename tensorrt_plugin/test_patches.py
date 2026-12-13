@@ -1,6 +1,7 @@
 """Equivalence test for the export patches, in pure PyTorch (fp16 deploy path, same CUDA kernels).
 
     python test_patches.py -c ../configs/det/coco_finetune/gtr_s.yml [--no-static-perm] [--no-fuse-gate]
+    python test_patches.py -c ../configs/det/coco_finetune/gtr_s.yml --gla primitive --dtype fp32
 """
 
 import argparse
@@ -30,6 +31,7 @@ def main():
     p.add_argument('--split-qkv', action='store_true')
     p.add_argument('--no-fold-gk', action='store_true')
     p.add_argument('--atlas', default='none', choices=['none', 'concat', 'pad'])
+    p.add_argument('--gla', default='plugin', choices=['plugin', 'linear_attention', 'primitive'])
     args = p.parse_args()
     dtype = torch.float16 if args.dtype == 'fp16' else torch.float32
 
@@ -42,7 +44,7 @@ def main():
     patched = copy.deepcopy(model)
     prepare_for_export(patched, (H, W), fuse_gate=not args.no_fuse_gate, gk_in_plugin=args.gk_in_plugin,
                        static_perm=not args.no_static_perm, split_qkv=args.split_qkv, fold_gk=not args.no_fold_gk,
-                       atlas=args.atlas)
+                       atlas=args.atlas, gla=args.gla)
 
     x = torch.randn(1, 3, H, W, device='cuda', dtype=dtype)
     with torch.no_grad():
@@ -50,7 +52,7 @@ def main():
         out = patched(x)
         feats_ref = model.backbone(x)
         feats_out = patched.backbone(x)
-    print(f'[patches] {task} {H}x{W} {args.dtype}: static_perm={not args.no_static_perm} fuse_gate={not args.no_fuse_gate} gk_in_plugin={args.gk_in_plugin} atlas={args.atlas}')
+    print(f'[patches] {task} {H}x{W} {args.dtype}: gla={args.gla} static_perm={not args.no_static_perm} fuse_gate={not args.no_fuse_gate} gk_in_plugin={args.gk_in_plugin} atlas={args.atlas}')
     for i, (a, b) in enumerate(zip(feats_ref, feats_out)):
         r = compare(a, b)
         print(f"  backbone feat{i} {str(r['shape']):<22} cos={r['cos']:.6f} max_abs={r['max_abs']:.4g} (ref |mean|={r['ref_abs_mean']:.4g})")
