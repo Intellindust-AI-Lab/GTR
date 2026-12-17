@@ -51,6 +51,7 @@ an indoor scene (right).
 </div>
 
 ## 🔥 Changelog
+- **[2026-12-17]** 🎉 GTR has been accepted to ICLR 2027!
 - **[2026-12-12]** 🚀 We are excited to see that ONNX now includes a native ```LinearAttention``` operator! GTR now supports FP32 ONNX inference. 
 
 > 🤔 From my perspective, the evolution from RNNs to attention and then to linear attention is a compelling illustration of the negation of the negation in dialectical materialism. Attention negated recurrence: it gave up the recurrent state and let every token attend directly to the whole history. Linear attention negates attention in turn, and recurrence comes back at a higher level. Its state is a fixed-size key-value memory that queries read from, so it keeps attention's associative lookup without having to store the entire history and scan it at every step. Recurrence from the RNN and retrieval from attention both survive in it, each in a changed form, which is what dialectics means by sublation.
@@ -401,10 +402,10 @@ If you find GTR useful in your research or applications, please consider giving 
 citing it by the following BibTeX entry.
 
 ```bibtex
-@article{gtr2026feng,
-  title   = {GTR: Gated Token Recurrence for Efficient Dense Prediction},
-  author  = {Feng, Zhe and Liu, Longfei and Liu, Wei and Chen, Kai and Kong, Jiangang and Zhou, Wei and Qian, Yifeng and Chen, Dexiong and Yu, Xuanlong and Shen, Xi},
-  journal = {arXiv preprint arXiv:2609.26590},
-  year    = {2026}
+@inproceedings{gtr2027feng,
+  title     = {{GTR}: Gated Token Recurrence for Efficient Dense Prediction},
+  author    = {Feng, Zhe and Liu, Longfei and Liu, Wei and Chen, Kai and Kong, Jiangang and Zhou, Wei and Qian, Yifeng and Chen, Dexiong and Yu, Xuanlong and Shen, Xi},
+  booktitle = {International Conference on Learning Representations},
+  year      = {2027}
 }
 ```
