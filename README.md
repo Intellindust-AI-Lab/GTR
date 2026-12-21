@@ -1,4 +1,5 @@
 <div align="center">
+<img src="assets/banner.gif" width="100%" />
 <h1>&emsp;&emsp;&nbsp;GTR 🏎️💨</h1>
 <h3>Gated Token Recurrence for Efficient Dense Prediction</h3>
 
